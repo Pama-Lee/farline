@@ -16,7 +16,7 @@ struct Composer<Models: View>: View {
   let effortLabel: LocalizedStringKey?
   @Binding var mode: PermissionMode
   @Binding var draft: String?
-  let onSend: (String, [String]) async throws -> Void
+  let onSend: (Outgoing) async throws -> Void
   let onStop: () async -> Void
   @ViewBuilder let modelSheet: () -> Models
 
@@ -31,6 +31,7 @@ struct Composer<Models: View>: View {
   @State private var showModels = ProcessInfo.processInfo.environment["FARLINE_SHEET"] == "models"
   @State private var sending = false
   @State private var sent = 0
+  @State private var stops = 0
   @State private var error: String?
   @State private var dictation = Dictation()
   @FocusState private var focused: Bool
@@ -40,6 +41,8 @@ struct Composer<Models: View>: View {
     var name: String
     var assetID: String?
     var preview: UIImage?
+    // The size the sent message shows it at.
+    var bubble: UIImage?
     var upload: Upload?
     var failed = false
   }
@@ -140,6 +143,7 @@ struct Composer<Models: View>: View {
 
         if running && trimmed.isEmpty && attachments.isEmpty {
           Button {
+            stops += 1
             Task { await onStop() }
           } label: {
             Image(systemName: "square.fill")
@@ -162,7 +166,7 @@ struct Composer<Models: View>: View {
             }
             .foregroundStyle(.white)
             .frame(width: 38, height: 38)
-            .background(canSend ? Color.fOrange : Color.sendOff, in: .circle)
+            .background(canSend || sending ? Color.fOrange : Color.sendOff, in: .circle)
           }
           .buttonStyle(PressStyle())
           .disabled(!canSend)
@@ -181,7 +185,9 @@ struct Composer<Models: View>: View {
     .padding(.horizontal, 15)
     .frame(maxWidth: 760)
     .sensoryFeedback(.impact(weight: .light), trigger: sent)
+    .sensoryFeedback(.impact(weight: .medium), trigger: stops)
     .sensoryFeedback(.start, trigger: dictation.on) { _, on in on }
+    .sensoryFeedback(.stop, trigger: dictation.on) { was, on in was && !on }
     .fullScreenCover(isPresented: $showCamera) {
       CameraPicker { addImage($0) }.ignoresSafeArea()
     }
@@ -237,15 +243,19 @@ struct Composer<Models: View>: View {
         if a.failed { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Color.fRed) }
       }
       Button {
-        attachments.removeAll { $0.id == a.id }
+        withAnimation(.smooth(duration: 0.2)) { attachments.removeAll { $0.id == a.id } }
       } label: {
         Image(systemName: "xmark")
           .font(.ui(10, .bold))
           .foregroundStyle(.white)
           .frame(width: 20, height: 20)
           .background(Color.black.opacity(0.6), in: .circle)
+          // A 20pt dot is hard to hit: the button is bigger than it looks.
+          .frame(width: 36, height: 36)
+          .contentShape(.rect)
       }
-      .offset(x: 6, y: -6)
+      .offset(x: 14, y: -14)
+      .accessibilityLabel(Text("Remove"))
     }
     .padding(.top, 6)
   }
@@ -299,23 +309,40 @@ struct Composer<Models: View>: View {
   }
 
   private func attach(_ image: UIImage, to id: UUID) async {
-    update(id) { $0.preview = image.preparingThumbnail(of: CGSize(width: 160, height: 160)) ?? image }
-    // HEIC and friends become JPEG, which the agent can read.
-    guard let jpeg = image.jpegData(compressionQuality: 0.85) else { return mark(id, failed: true) }
+    // HEIC and friends become JPEG, which the agent can read. Encoding and
+    // scaling a full-size photo drops frames, so it happens off the main thread.
+    let bubbleSize = ImageStore.thumbnail
+    let (jpeg, chip, bubble) = await Task.detached(priority: .userInitiated) { () -> (Data?, UIImage?, UIImage?) in
+      guard let jpeg = image.jpegData(compressionQuality: 0.85) else { return (nil, nil, nil) }
+      return (jpeg, Thumbnail.make(jpeg, maxPixel: 200), Thumbnail.make(jpeg, maxPixel: bubbleSize))
+    }.value
+    guard let jpeg else { return mark(id, failed: true) }
+    update(id) {
+      $0.preview = chip
+      $0.bubble = bubble
+    }
     await upload(id, data: jpeg, name: "photo-\(Int(Date().timeIntervalSince1970)).jpg", mime: "image/jpeg")
   }
 
   private func addFiles(_ urls: [URL]) {
+    let bubbleSize = ImageStore.thumbnail
     for url in urls {
       let a = Attachment(name: url.lastPathComponent)
       attachments.append(a)
+      let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
       Task {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        guard let data = try? Data(contentsOf: url) else { return mark(a.id, failed: true) }
-        let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
-        if mime.hasPrefix("image/"), let image = UIImage(data: data) {
-          update(a.id) { $0.preview = image.preparingThumbnail(of: CGSize(width: 160, height: 160)) }
+        // Reading a big file shouldn't hold up the screen either.
+        let (data, chip, bubble) = await Task.detached(priority: .userInitiated) { () -> (Data?, UIImage?, UIImage?) in
+          let scoped = url.startAccessingSecurityScopedResource()
+          defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+          guard let data = try? Data(contentsOf: url) else { return (nil, nil, nil) }
+          guard mime.hasPrefix("image/") else { return (data, nil, nil) }
+          return (data, Thumbnail.make(data, maxPixel: 200), Thumbnail.make(data, maxPixel: bubbleSize))
+        }.value
+        guard let data else { return mark(a.id, failed: true) }
+        update(a.id) {
+          $0.preview = chip
+          $0.bubble = bubble
         }
         await upload(a.id, data: data, name: url.lastPathComponent, mime: mime)
       }
@@ -341,21 +368,39 @@ struct Composer<Models: View>: View {
     update(id) { $0.failed = failed }
   }
 
+  // The composer empties on the tap, not when the server answers: on a slow
+  // link the text would sit there looking unsent. A failure puts it back.
   private func send() {
     guard canSend else { return }
     dictation.stop()
-    let message = trimmed
-    let uploads = attachments.compactMap { $0.upload?.id }
+    let ready = attachments.filter { $0.upload != nil }
+    let message = Outgoing(
+      text: trimmed,
+      uploads: ready.compactMap { $0.upload?.id },
+      images: ready.compactMap { $0.upload?.isImage == true ? $0.bubble : nil },
+      files: ready.compactMap { $0.upload?.isImage == true ? nil : $0.name }
+    )
+    // The server's copy of each photo is the one just picked: no download to wait for.
+    for a in ready {
+      if let up = a.upload, up.isImage, let bubble = a.bubble {
+        ImageStore.shared.put(bubble, for: api.url("/api/uploads/\(up.id)"), maxPixel: ImageStore.thumbnail)
+      }
+    }
+    let keptText = text
+    let keptAttachments = attachments
     sending = true
     error = nil
+    sent += 1
+    text = ""
+    attachments = []
     Task {
       defer { sending = false }
       do {
-        try await onSend(message, uploads)
-        text = ""
-        attachments = []
-        sent += 1
+        try await onSend(message)
       } catch {
+        // Back in the composer, ahead of anything typed since.
+        text = text.isEmpty ? keptText : keptText + "\n" + text
+        attachments = keptAttachments + attachments
         withAnimation { self.error = error.localizedDescription }
       }
     }

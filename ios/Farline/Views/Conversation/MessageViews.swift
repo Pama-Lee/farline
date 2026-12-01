@@ -4,9 +4,10 @@ import AVFoundation
 import SwiftUI
 import UIKit
 
-struct UserMessage: View {
+struct UserMessage<Menu: View>: View {
   let item: UserItem
   let api: APIClient
+  @ViewBuilder let menu: () -> Menu
 
   var body: some View {
     VStack(alignment: .trailing, spacing: 6) {
@@ -21,33 +22,82 @@ struct UserMessage: View {
       }
       if let files = item.files?.filter({ !isImagePath($0) }), !files.isEmpty {
         ForEach(files, id: \.self) { f in
-          Label {
-            Text(verbatim: StepText.fileName(f).replacing(/^[\w-]{12}-/, with: ""))
-          } icon: {
-            Image(systemName: "doc.text")
-          }
-          .font(.ui(15))
-          .foregroundStyle(Color.text2)
-          .lineLimit(1)
-          .padding(.horizontal, 12)
-          .padding(.vertical, 7)
-          .background(Color.surface, in: .rect(cornerRadius: 14))
-          .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.line))
+          FileChip(name: StepText.fileName(f).replacing(/^[\w-]{12}-/, with: ""))
         }
       }
       if !item.text.isEmpty {
-        Text(item.text)
-          .font(.ui(16.5))
-          .lineSpacing(4)
-          .foregroundStyle(Color.text1)
-          .padding(.horizontal, 15)
-          .padding(.vertical, 10)
-          .background(Color.tile, in: .rect(cornerRadius: 20))
+        UserBubble(text: item.text)
       }
       ReactionPills(reactions: item.reactions)
     }
+    // Long press lifts the message itself, not the empty width beside it.
+    .contentShape(.contextMenuPreview, .rect(cornerRadius: 20))
+    .contextMenu(menuItems: menu)
     .frame(maxWidth: .infinity, alignment: .trailing)
     .padding(.leading, 56)
+  }
+}
+
+// The message just sent, until the server's copy replaces it. Drawn the same,
+// so the swap doesn't show.
+struct OutgoingMessage: View {
+  let message: Outgoing
+
+  var body: some View {
+    VStack(alignment: .trailing, spacing: 6) {
+      if !message.images.isEmpty {
+        HStack(spacing: 6) {
+          ForEach(Array(message.images.enumerated()), id: \.offset) { _, image in
+            Image(uiImage: image)
+              .resizable()
+              .scaledToFill()
+              .frame(width: 96, height: 96)
+              .clipShape(.rect(cornerRadius: 14))
+          }
+        }
+      }
+      ForEach(Array(message.files.enumerated()), id: \.offset) { _, name in
+        FileChip(name: name)
+      }
+      if !message.text.isEmpty {
+        UserBubble(text: message.text)
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .trailing)
+    .padding(.leading, 56)
+  }
+}
+
+private struct UserBubble: View {
+  let text: String
+
+  var body: some View {
+    Text(text)
+      .font(.ui(16.5))
+      .lineSpacing(4)
+      .foregroundStyle(Color.text1)
+      .padding(.horizontal, 15)
+      .padding(.vertical, 10)
+      .background(Color.tile, in: .rect(cornerRadius: 20))
+  }
+}
+
+private struct FileChip: View {
+  let name: String
+
+  var body: some View {
+    Label {
+      Text(verbatim: name)
+    } icon: {
+      Image(systemName: "doc.text")
+    }
+    .font(.ui(15))
+    .foregroundStyle(Color.text2)
+    .lineLimit(1)
+    .padding(.horizontal, 12)
+    .padding(.vertical, 7)
+    .background(Color.surface, in: .rect(cornerRadius: 14))
+    .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.line))
   }
 }
 
@@ -210,19 +260,22 @@ struct StepsRow: View {
       .font(.ui(14.5))
       .foregroundStyle(Color.text2)
       .lineLimit(1)
+      // The whole row opens it, not just the words: a one-line target is
+      // easy to miss with a thumb.
+      .padding(.vertical, 6)
+      .frame(maxWidth: .infinity, alignment: .leading)
       .contentShape(.rect)
     }
-    .buttonStyle(PressStyle())
+    .buttonStyle(DimStyle())
   }
 }
 
 // Asks before a tool runs; pinned above the composer.
 struct PermissionCard: View {
   let tool: ToolItem
-  let model: SessionModel
+  // The card leaves as soon as this is called; the bar plays the haptic.
+  let onDecide: (String, APIClient.Decision) -> Void
 
-  @State private var sending = false
-  @State private var decided = 0
   @State private var detailHeight: CGFloat = 0
 
   var body: some View {
@@ -269,13 +322,11 @@ struct PermissionCard: View {
           .padding(.top, 8)
       }
     }
-    .disabled(sending)
     .padding(.horizontal, 18)
     .padding(.top, 18)
     .padding(.bottom, ask.canAlways ? 8 : 18)
     .background(Color.surface, in: .rect(cornerRadius: 28))
     .shadow(color: .black.opacity(0.08), radius: 12, y: 6)
-    .sensoryFeedback(.impact(weight: .medium), trigger: decided)
   }
 
   private var headline: String {
@@ -301,12 +352,7 @@ struct PermissionCard: View {
 
   private func decide(_ d: APIClient.Decision) {
     guard let ask = tool.permission else { return }
-    sending = true
-    decided += 1
-    Task {
-      defer { sending = false }
-      try? await model.decide(ask.reqId, d)
-    }
+    onDecide(ask.reqId, d)
   }
 }
 
@@ -314,10 +360,12 @@ struct PermissionCard: View {
 struct AskCard: View {
   let item: AskItem
   let model: SessionModel
+  let onFail: (Error) -> Void
 
   @State private var picked: [String: [String]] = [:]
   @State private var other: [String: String] = [:]
   @State private var sending = false
+  @State private var submitted = 0
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
@@ -332,6 +380,7 @@ struct AskCard: View {
     .padding(.bottom, 18)
     .frame(maxWidth: .infinity, alignment: .leading)
     .overlay(RoundedRectangle(cornerRadius: 22).strokeBorder(Color.line))
+    .sensoryFeedback(.impact(weight: .medium), trigger: submitted)
   }
 
   private var answeredBody: some View {
@@ -418,10 +467,15 @@ struct AskCard: View {
   private func submit(skip: Bool) {
     guard let reqId = item.reqId else { return }
     sending = true
+    submitted += 1
     let answers = skip ? nil : Dictionary(uniqueKeysWithValues: item.questions.map { ($0.question, answer($0.question)) })
     Task {
       defer { sending = false }
-      try? await model.answer(reqId, answers)
+      do {
+        try await model.answer(reqId, answers)
+      } catch {
+        onFail(error)
+      }
     }
   }
 }
@@ -543,20 +597,6 @@ struct ThinkingIndicator: View {
     if s < 60 { return String(localized: "\(s)s") }
     let m = s / 60
     return m < 60 ? String(localized: "\(m)m \(s % 60)s") : String(localized: "\(m / 60)h \(m % 60)m")
-  }
-}
-
-struct RemoteImage: View {
-  let url: URL
-
-  var body: some View {
-    AsyncImage(url: url) { phase in
-      switch phase {
-      case .success(let image): image.resizable().scaledToFill()
-      case .failure: Image(systemName: "photo").foregroundStyle(Color.text3)
-      default: Rectangle().fill(Color.fillGray)
-      }
-    }
   }
 }
 

@@ -22,6 +22,8 @@ struct ConversationView: View {
   @State private var renaming = false
   @State private var newTitle = ""
   @State private var toast: String?
+  @State private var copies = 0
+  @State private var reactions = 0
 
   struct SheetID: Identifiable {
     let id: String
@@ -51,6 +53,10 @@ struct ConversationView: View {
         ForEach(model.blocks) { block in
           blockView(block)
         }
+        if let outgoing = model.outgoing {
+          OutgoingMessage(message: outgoing)
+            .padding(.vertical, 12)
+        }
         if model.running && !model.streamingText {
           ThinkingIndicator(since: model.runningSince)
             .padding(.top, 18)
@@ -70,6 +76,8 @@ struct ConversationView: View {
     .defaultScrollAnchor(.bottom, for: .initialOffset)
     .defaultScrollAnchor(.bottom, for: .sizeChanges)
     .scrollDismissesKeyboard(.interactively)
+    // A tap on the thread puts the keyboard away, as in Messages.
+    .simultaneousGesture(TapGesture().onEnded { hideKeyboard() })
     .onScrollGeometryChange(for: Bool.self) { geo in
       geo.visibleRect.maxY >= geo.contentSize.height - 80
     } action: { _, bottom in
@@ -96,24 +104,28 @@ struct ConversationView: View {
       }
     }
     .overlay(alignment: .bottom) {
-      if !atBottom {
-        Button {
-          stick = true
-          withAnimation(.smooth) { scroll.scrollTo(edge: .bottom) }
-        } label: {
-          Image(systemName: "arrow.down")
-            .font(.ui(16, .medium))
-            .foregroundStyle(Color.text1)
-            .frame(width: 40, height: 40)
+      // Animated on its own: an animation on the scroll view would also
+      // animate whatever the thread did in the same update.
+      ZStack {
+        if !atBottom {
+          Button {
+            stick = true
+            withAnimation(.smooth) { scroll.scrollTo(edge: .bottom) }
+          } label: {
+            Image(systemName: "arrow.down")
+              .font(.ui(16, .medium))
+              .foregroundStyle(Color.text1)
+              .frame(width: 44, height: 44)
+          }
+          .glassEffect(.regular.interactive(), in: .circle)
+          .padding(.bottom, 8)
+          .transition(.scale.combined(with: .opacity))
         }
-        .glassEffect(.regular.interactive(), in: .circle)
-        .padding(.bottom, 8)
-        .transition(.scale.combined(with: .opacity))
       }
+      .animation(.smooth, value: atBottom)
     }
-    .animation(.smooth, value: atBottom)
     .safeAreaBar(edge: .bottom) {
-      bottomBar
+      ConversationBar(model: model, toast: $toast)
     }
     .overlay(alignment: .top) {
       if let toast {
@@ -147,6 +159,14 @@ struct ConversationView: View {
     }
     .sensoryFeedback(.success, trigger: model.finishedTurns)
     .sensoryFeedback(.warning, trigger: model.state?.status == .requiresAction) { _, new in new }
+    .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.7), trigger: copies)
+    .sensoryFeedback(.selection, trigger: reactions)
+    // Sent: back to the end, where the message is.
+    .onChange(of: model.outgoing?.id) { _, id in
+      guard id != nil else { return }
+      stick = true
+      scroll.scrollTo(edge: .bottom)
+    }
     .task { model.connect() }
     .onDisappear { model.disconnect() }
     .onChange(of: scenePhase) { _, phase in
@@ -164,93 +184,24 @@ struct ConversationView: View {
   }
 
   @ViewBuilder
-  private var bottomBar: some View {
-    VStack(spacing: 10) {
-      if let tool = model.pendingPermission {
-        PermissionCard(tool: tool, model: model)
-          .id(tool.id)
-          .padding(.horizontal, 15)
-          .transition(.move(edge: .bottom).combined(with: .opacity))
-      }
-      if model.busyElsewhere {
-        HStack(spacing: 8) {
-          Ring(size: 16, width: 2)
-          Text("Running elsewhere")
-        }
-        .font(.ui(14))
-        .foregroundStyle(Color.text2)
-        .frame(maxWidth: .infinity, minHeight: 50)
-        .background(Color.surface, in: .capsule)
-        .shadow(color: .black.opacity(0.08), radius: 7, y: 3)
-        .padding(.horizontal, 15)
-      } else if let state = model.state {
-        Composer(
-          placeholder: "Reply",
-          api: model.api,
-          running: model.busy,
-          modelLabel: app.catalog.current(provider: state.provider, model: state.model)?.label ?? state.model,
-          effortLabel: effortLabel(state),
-          mode: Binding(get: { state.permissionMode }, set: { m in perform { try await model.update(.init(permissionMode: m)) } }),
-          draft: Binding(get: { model.draft }, set: { model.draft = $0 }),
-          onSend: { text, uploads in
-            stick = true
-            scroll.scrollTo(edge: .bottom)
-            try await model.send(text, uploads: uploads)
-          },
-          onStop: { await model.interrupt() }
-        ) {
-          ModelSheet(
-            catalog: app.catalog,
-            provider: state.provider,
-            model: state.model,
-            effort: state.effort,
-            classifierModel: state.classifierModel,
-            lockAgent: true,
-            onModel: { m in
-              perform {
-                if m.provider == state.provider {
-                  try await model.update(.init(model: m.value))
-                } else {
-                  try await model.update(.init(provider: m.provider, model: m.value))
-                  withAnimation { toast = String(localized: "Switched to \(m.label)") }
-                }
-              }
-            },
-            onEffort: { e in perform { try await model.update(.init(effort: e)) } },
-            onClassifier: { c in perform { try await model.update(.init(classifierModel: c)) } }
-          )
-        }
-      }
-    }
-    .padding(.bottom, 6)
-    .animation(.smooth, value: model.pendingPermission?.id)
-  }
-
-  private func effortLabel(_ state: SessionState) -> LocalizedStringKey? {
-    guard let effort = state.effort, app.catalog.current(provider: state.provider, model: state.model)?.efforts?.isEmpty == false else { return nil }
-    return effort.title
-  }
-
-  @ViewBuilder
   private func blockView(_ block: Block) -> some View {
     switch block {
     case .user(let item):
-      UserMessage(item: item, api: model.api)
-        .contextMenu {
-          Button("Copy", systemImage: "doc.on.doc") { copy(item.text) }
-          if !model.running {
-            Button("Rewind to here", systemImage: "arrow.uturn.backward") { rewinding = item }
-          }
-          Menu {
-            ReactionButtons { emoji in react(item.id, emoji) }
-          } label: {
-            Label("React", systemImage: "face.smiling")
-          }
+      UserMessage(item: item, api: model.api) {
+        Button("Copy", systemImage: "doc.on.doc") { copy(item.text) }
+        if !model.running {
+          Button("Rewind to here", systemImage: "arrow.uturn.backward") { rewinding = item }
         }
-        .padding(.vertical, 12)
+        Menu {
+          ReactionButtons { emoji in react(item.id, emoji) }
+        } label: {
+          Label("React", systemImage: "face.smiling")
+        }
+      }
+      .padding(.vertical, 12)
     case .text(let item, let last):
       VStack(alignment: .leading, spacing: 8) {
-        MarkdownView(text: item.text)
+        MarkdownView(text: item.text, streaming: item.streaming == true)
         if item.edited == true {
           Text("Edited").font(.ui(12.5)).foregroundStyle(Color.text3)
         }
@@ -268,9 +219,11 @@ struct ConversationView: View {
       .padding(.vertical, 7)
     case .steps(let id, let steps):
       StepsRow(steps: steps, live: model.running) { openSteps = SheetID(id: id) }
-        .padding(.vertical, 6)
     case .ask(let item):
-      AskCard(item: item, model: model)
+      AskCard(item: item, model: model) { error in
+        app.handle(error)
+        withAnimation { toast = error.localizedDescription }
+      }
         .padding(.vertical, 7)
     case .notice(let item):
       NoticeView(item: item)
@@ -319,11 +272,106 @@ struct ConversationView: View {
 
   private func copy(_ text: String) {
     UIPasteboard.general.string = text
+    copies += 1
     withAnimation { toast = String(localized: "Copied") }
   }
 
   private func react(_ itemId: String, _ emoji: String) {
+    reactions += 1
     perform { try await model.react(itemId: itemId, emoji: emoji) }
+  }
+
+  private func hideKeyboard() {
+    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+  }
+
+  private func perform(_ work: @escaping @MainActor () async throws -> Void) {
+    Task {
+      do {
+        try await work()
+      } catch {
+        app.handle(error)
+        withAnimation { toast = error.localizedDescription }
+      }
+    }
+  }
+}
+
+// The permission card and the composer. A view of its own, taking nothing
+// that changes with the thread, so the dozen patches a second of a streaming
+// reply don't redraw the composer under the user's typing.
+private struct ConversationBar: View {
+  let model: SessionModel
+  @Binding var toast: String?
+
+  @Environment(AppModel.self) private var app
+  @State private var decisions = 0
+
+  var body: some View {
+    VStack(spacing: 10) {
+      if let tool = model.pendingPermission {
+        PermissionCard(tool: tool) { reqId, decision in
+          decisions += 1
+          perform { try await model.decide(reqId, decision) }
+        }
+        .id(tool.id)
+        .padding(.horizontal, 15)
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+      }
+      if model.busyElsewhere {
+        HStack(spacing: 8) {
+          Ring(size: 16, width: 2)
+          Text("Running elsewhere")
+        }
+        .font(.ui(14))
+        .foregroundStyle(Color.text2)
+        .frame(maxWidth: .infinity, minHeight: 50)
+        .background(Color.surface, in: .capsule)
+        .shadow(color: .black.opacity(0.08), radius: 7, y: 3)
+        .padding(.horizontal, 15)
+      } else if let state = model.state {
+        Composer(
+          placeholder: "Reply",
+          api: model.api,
+          running: model.busy,
+          modelLabel: app.catalog.current(provider: state.provider, model: state.model)?.label ?? state.model,
+          effortLabel: effortLabel(state),
+          mode: Binding(get: { state.permissionMode }, set: { m in perform { try await model.update(.init(permissionMode: m)) } }),
+          draft: Binding(get: { model.draft }, set: { model.draft = $0 }),
+          onSend: { message in try await model.send(message) },
+          onStop: { await model.interrupt() }
+        ) {
+          ModelSheet(
+            catalog: app.catalog,
+            provider: state.provider,
+            model: state.model,
+            effort: state.effort,
+            classifierModel: state.classifierModel,
+            lockAgent: true,
+            onModel: { m in
+              perform {
+                if m.provider == state.provider {
+                  try await model.update(.init(model: m.value))
+                } else {
+                  try await model.update(.init(provider: m.provider, model: m.value))
+                  withAnimation { toast = String(localized: "Switched to \(m.label)") }
+                }
+              }
+            },
+            onEffort: { e in perform { try await model.update(.init(effort: e)) } },
+            onClassifier: { c in perform { try await model.update(.init(classifierModel: c)) } }
+          )
+        }
+      }
+    }
+    .padding(.bottom, 6)
+    .animation(.smooth, value: model.pendingPermission?.id)
+    .sensoryFeedback(.impact(weight: .medium), trigger: decisions)
+  }
+
+  private func effortLabel(_ state: SessionState) -> LocalizedStringKey? {
+    guard let effort = state.effort, app.catalog.current(provider: state.provider, model: state.model)?.efforts?.isEmpty == false else { return nil }
+    return effort.title
   }
 
   private func perform(_ work: @escaping @MainActor () async throws -> Void) {

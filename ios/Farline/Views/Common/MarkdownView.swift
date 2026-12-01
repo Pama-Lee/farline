@@ -3,14 +3,21 @@
 import SwiftUI
 import UIKit
 
-struct MarkdownView: View {
+struct MarkdownView: View, Equatable {
   let text: String
   var size: CGFloat = 16.5
+  // Still arriving: its text changes every patch, so keeping its parse would
+  // only fill the cache. Its finished blocks are kept all the same.
+  var streaming = false
 
   var body: some View {
+    let blocks = streaming ? Markdown.blocks(text) : RenderCache.value("md \(text)") { Markdown.blocks(text) }
     VStack(alignment: .leading, spacing: 14) {
-      ForEach(Array(Markdown.blocks(text).enumerated()), id: \.offset) { _, block in
-        blockView(block)
+      ForEach(Array(blocks.enumerated()), id: \.offset) { i, block in
+        // Equal blocks skip their body: while a reply streams only the last
+        // one is drawn again.
+        MarkdownBlockView(block: block, size: size, cache: !streaming || i < blocks.count - 1)
+          .equatable()
       }
     }
     .font(.ui(size))
@@ -19,19 +26,57 @@ struct MarkdownView: View {
     .frame(maxWidth: .infinity, alignment: .leading)
   }
 
+  // Inline markdown with the web's code and link looks.
+  static func styled(_ text: String, size: CGFloat) -> AttributedString {
+    var a = Markdown.inline(text)
+    var codes: [Range<AttributedString.Index>] = []
+    for run in a.runs {
+      if run.inlinePresentationIntent?.contains(.code) == true { codes.append(run.range) }
+      if run.link != nil {
+        a[run.range].underlineStyle = Text.LineStyle.single
+        a[run.range].foregroundColor = Color.text1
+      }
+      if run.inlinePresentationIntent?.contains(.stronglyEmphasized) == true {
+        a[run.range].font = Font.ui(size, .semibold)
+      }
+    }
+    for range in codes.reversed() {
+      var code = AttributedString("\u{2009}" + String(a[range].characters) + "\u{2009}")
+      code.font = Font.mono(size * 0.84)
+      code.backgroundColor = Color.inlineCode
+      a.replaceSubrange(range, with: code)
+    }
+    return a
+  }
+}
+
+struct MarkdownBlockView: View, Equatable {
+  let block: MarkdownBlock
+  let size: CGFloat
+  // False for the block still being written.
+  let cache: Bool
+
+  var body: some View {
+    blockView(block)
+  }
+
+  private func styled(_ text: String, size: CGFloat) -> AttributedString {
+    cache ? RenderCache.value("in \(size) \(text)") { MarkdownView.styled(text, size: size) } : MarkdownView.styled(text, size: size)
+  }
+
   @ViewBuilder
   private func blockView(_ block: MarkdownBlock) -> some View {
     switch block {
     case .heading(let level, let text):
-      Text(Self.styled(text, size: level <= 1 ? 20 : level == 2 ? 18 : 17))
+      Text(styled(text, size: level <= 1 ? 20 : level == 2 ? 18 : 17))
         .font(.ui(level <= 1 ? 20 : level == 2 ? 18 : 17, .semibold))
         .padding(.top, 6)
     case .paragraph(let text):
-      Text(Self.styled(text, size: size))
+      Text(styled(text, size: size))
         .lineSpacing(6)
         .fixedSize(horizontal: false, vertical: true)
     case .code(let language, let code):
-      CodeBlockView(language: language, code: code)
+      CodeBlockView(language: language, code: code, cache: cache)
     case .list(let ordered, let start, let items):
       VStack(alignment: .leading, spacing: 8) {
         ForEach(Array(items.enumerated()), id: \.offset) { i, item in
@@ -47,7 +92,7 @@ struct MarkdownView: View {
             }
             .foregroundStyle(Color.text2)
             .frame(minWidth: 14, alignment: .trailing)
-            Text(Self.styled(item.text, size: size))
+            Text(styled(item.text, size: size))
               .lineSpacing(6)
               .fixedSize(horizontal: false, vertical: true)
           }
@@ -57,7 +102,7 @@ struct MarkdownView: View {
     case .quote(let text):
       HStack(spacing: 11) {
         Rectangle().fill(Color.line).frame(width: 3)
-        Text(Self.styled(text, size: size))
+        Text(styled(text, size: size))
           .foregroundStyle(Color.text2)
           .lineSpacing(6)
           .fixedSize(horizontal: false, vertical: true)
@@ -86,7 +131,7 @@ struct MarkdownView: View {
   }
 
   private func tableCell(_ text: String, header: Bool) -> some View {
-    Text(Self.styled(text, size: 14))
+    Text(styled(text, size: 14))
       .font(.ui(14, header ? .semibold : .regular))
       .lineLimit(1)
       .padding(.horizontal, 11)
@@ -95,38 +140,20 @@ struct MarkdownView: View {
       .background(header ? Color.rowFill : Color.clear)
       .border(Color.line, width: 0.5)
   }
-
-  // Inline markdown with the web's code and link looks.
-  static func styled(_ text: String, size: CGFloat) -> AttributedString {
-    var a = Markdown.inline(text)
-    var codes: [Range<AttributedString.Index>] = []
-    for run in a.runs {
-      if run.inlinePresentationIntent?.contains(.code) == true { codes.append(run.range) }
-      if run.link != nil {
-        a[run.range].underlineStyle = Text.LineStyle.single
-        a[run.range].foregroundColor = Color.text1
-      }
-      if run.inlinePresentationIntent?.contains(.stronglyEmphasized) == true {
-        a[run.range].font = Font.ui(size, .semibold)
-      }
-    }
-    for range in codes.reversed() {
-      var code = AttributedString("\u{2009}" + String(a[range].characters) + "\u{2009}")
-      code.font = Font.mono(size * 0.84)
-      code.backgroundColor = Color.inlineCode
-      a.replaceSubrange(range, with: code)
-    }
-    return a
-  }
 }
 
 struct CodeBlockView: View {
   let language: String
   let code: String
+  var cache = true
+
+  private var highlighted: AttributedString {
+    cache ? RenderCache.value("code \(language) \(code)") { Highlight.code(code, language: language) } : Highlight.code(code, language: language)
+  }
 
   var body: some View {
     ScrollView(.horizontal, showsIndicators: false) {
-      Text(Highlight.code(code, language: language))
+      Text(highlighted)
         .font(.mono(13))
         .lineSpacing(7)
         .fixedSize(horizontal: true, vertical: true)
@@ -135,6 +162,8 @@ struct CodeBlockView: View {
     }
     .background(Color.surface, in: .rect(cornerRadius: 18))
     .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(Color.line))
+    // Long press lifts the card itself, corners and all.
+    .contentShape(.contextMenuPreview, .rect(cornerRadius: 18))
     .contextMenu {
       Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = code }
     }

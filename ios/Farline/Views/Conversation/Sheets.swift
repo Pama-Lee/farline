@@ -125,8 +125,7 @@ struct StepDetail: View {
           if let images = tool.images, !images.isEmpty {
             FieldLabel("Images")
             ForEach(images, id: \.url) { image in
-              RemoteImage(url: api.url(image.url))
-                .scaledToFit()
+              RemoteImage(url: api.url(image.url), maxPixel: ImageStore.full, mode: .fit)
                 .clipShape(.rect(cornerRadius: 14))
             }
           }

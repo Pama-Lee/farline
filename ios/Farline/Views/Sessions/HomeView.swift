@@ -51,6 +51,11 @@ struct HomeView: View {
         }
     }
     .tint(Color.text1)
+    // Back from a session: its status changed while it was open, so don't
+    // wait for the next poll to show that.
+    .onChange(of: path.isEmpty) { _, home in
+      if home { Task { await load() } }
+    }
     .sheet(item: $sheet) { which in
       switch which {
       case .device:

@@ -90,10 +90,10 @@ struct NewConversationView: View {
     classifier = prefs?.classifierModel ?? ""
   }
 
-  private func create(_ text: String, _ uploads: [String]) async throws {
+  private func create(_ message: Outgoing) async throws {
     let id = try await api.createSession(.init(
-      text: text,
-      uploads: uploads.isEmpty ? nil : uploads,
+      text: message.text,
+      uploads: message.uploads.isEmpty ? nil : message.uploads,
       cwd: cwd,
       provider: provider,
       model: model,

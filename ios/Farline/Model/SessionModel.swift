@@ -2,6 +2,18 @@
 // restart, the app being suspended) is healed by fetching the snapshot again.
 import Foundation
 import Observation
+import UIKit
+
+// A message on its way, drawn at the end of the thread from the moment Send is
+// tapped until the server's copy arrives.
+struct Outgoing: Identifiable {
+  let id = UUID()
+  let text: String
+  let uploads: [String]
+  // Thumbnails of the photos, and the names of the other files.
+  var images: [UIImage] = []
+  var files: [String] = []
+}
 
 @MainActor
 @Observable
@@ -11,9 +23,16 @@ final class SessionModel {
 
   private(set) var state: SessionState?
   private(set) var items: [Item] = [] {
-    didSet { blocks = Block.build(items) }
+    didSet { itemsChanged() }
   }
   private(set) var blocks: [Block] = []
+  // The tool call waiting for a yes or no, shown above the composer. Kept
+  // rather than computed so the composer isn't redrawn by every patch.
+  private(set) var pendingPermission: ToolItem?
+  private(set) var outgoing: Outgoing?
+  // Answered here and hidden at once; the server's patch follows.
+  @ObservationIgnored private var decided: Set<String> = []
+  @ObservationIgnored private var userIdsBeforeSend: Set<String> = []
   private(set) var hasEarlier = false
   private(set) var error: String?
   // Bumped when a turn finishes, for haptics.
@@ -26,10 +45,37 @@ final class SessionModel {
   private var seq = 0
   private var all = false
   private var task: Task<Void, Never>?
+  // False until the first snapshot: a turn that finished while the session
+  // was closed shouldn't buzz as if it just ended.
+  @ObservationIgnored private var synced = false
+
+  // What each recent session looked like when it was last open. Opening it
+  // again shows that at once, instead of a spinner, while a fresh snapshot loads.
+  private struct Seen {
+    let state: SessionState
+    let items: [Item]
+    let hasEarlier: Bool
+  }
+  private static var seen: [String: Seen] = [:]
+  private static var seenOrder: [String] = []
 
   init(id: String, api: APIClient) {
     self.id = id
     self.api = api
+    if let last = Self.seen[id] {
+      setState(last.state, counting: false)
+      items = last.items
+      hasEarlier = last.hasEarlier
+      itemsChanged()
+    }
+  }
+
+  private func remember() {
+    guard let state else { return }
+    Self.seen[id] = Seen(state: state, items: items, hasEarlier: hasEarlier)
+    Self.seenOrder.removeAll { $0 == id }
+    Self.seenOrder.append(id)
+    if Self.seenOrder.count > 12 { Self.seen[Self.seenOrder.removeFirst()] = nil }
   }
 
   var running: Bool { state?.status == .running }
@@ -37,12 +83,27 @@ final class SessionModel {
   // Working, or waiting on the user.
   var busy: Bool { state?.status == .running || state?.status == .requiresAction }
 
-  // The tool call waiting for a yes or no, shown above the composer.
-  var pendingPermission: ToolItem? {
-    for item in items {
-      if case .tool(let t) = item, t.permission?.pending == true { return t }
+  private func itemsChanged() {
+    blocks = Block.build(items)
+    refreshPermission()
+    // The server has the message we were showing: its copy takes over.
+    if outgoing != nil, items.contains(where: { item in
+      if case .user(let u) = item { return !userIdsBeforeSend.contains(u.id) }
+      return false
+    }) {
+      outgoing = nil
     }
-    return nil
+  }
+
+  private func refreshPermission() {
+    var next: ToolItem?
+    for item in items {
+      if case .tool(let t) = item, let ask = t.permission, ask.pending, !decided.contains(ask.reqId) {
+        next = t
+        break
+      }
+    }
+    if next != pendingPermission { pendingPermission = next }
   }
 
   // A reply is arriving, so the thinking dots step aside.
@@ -66,6 +127,7 @@ final class SessionModel {
   func disconnect() {
     task?.cancel()
     task = nil
+    remember()
   }
 
   func loadAll() {
@@ -78,7 +140,8 @@ final class SessionModel {
       do {
         let snap = try await api.snapshot(id, all: all)
         if Task.isCancelled { return }
-        setState(snap.state)
+        setState(snap.state, counting: synced)
+        synced = true
         items = snap.items
         hasEarlier = snap.hasEarlier
         seq = snap.seq
@@ -108,26 +171,53 @@ final class SessionModel {
     }
   }
 
-  private func setState(_ s: SessionState) {
+  private func setState(_ s: SessionState, counting: Bool = true) {
     let was = state?.status
     state = s
     if s.status == .running, was != .running { runningSince = Date() }
-    if was == .running, s.status == .idle { finishedTurns += 1 }
+    if counting, was == .running, s.status == .idle { finishedTurns += 1 }
     if s.status != .running { runningSince = nil }
   }
 
   // MARK: - Actions
 
-  func send(_ text: String, uploads: [String]) async throws {
-    try await api.sendMessage(id, text: text, uploads: uploads)
+  func send(_ message: Outgoing) async throws {
+    userIdsBeforeSend = Set(items.compactMap { item -> String? in
+      if case .user(let u) = item { return u.id }
+      return nil
+    })
+    outgoing = message
+    do {
+      try await api.sendMessage(id, text: message.text, uploads: message.uploads)
+    } catch {
+      if outgoing?.id == message.id { outgoing = nil }
+      throw error
+    }
+    // The stream nearly always brings the message before the reply lands. If
+    // it's down, the next snapshot will: don't leave a copy standing.
+    guard outgoing?.id == message.id else { return }
+    let mine = message.id
+    Task { [weak self] in
+      try? await Task.sleep(for: .seconds(4))
+      if self?.outgoing?.id == mine { self?.outgoing = nil }
+    }
   }
 
   func interrupt() async {
     try? await api.interrupt(id)
   }
 
+  // The card goes the moment it's tapped, and comes back if the server says no.
   func decide(_ reqId: String, _ decision: APIClient.Decision) async throws {
-    try await api.decide(id, reqId: reqId, decision: decision)
+    decided.insert(reqId)
+    refreshPermission()
+    do {
+      try await api.decide(id, reqId: reqId, decision: decision)
+    } catch {
+      decided.remove(reqId)
+      refreshPermission()
+      throw error
+    }
   }
 
   func answer(_ reqId: String, _ answers: [String: String]?) async throws {

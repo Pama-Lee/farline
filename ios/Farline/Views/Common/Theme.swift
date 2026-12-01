@@ -130,6 +130,16 @@ struct PressStyle: ButtonStyle {
   }
 }
 
+// Full-width text rows dim instead, as links do: shrinking a whole row
+// slides its words sideways.
+struct DimStyle: ButtonStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .opacity(configuration.isPressed ? 0.45 : 1)
+      .animation(.smooth(duration: 0.12), value: configuration.isPressed)
+  }
+}
+
 // Sheets share the page background, like the web's.
 extension View {
   func farlineSheet() -> some View {
